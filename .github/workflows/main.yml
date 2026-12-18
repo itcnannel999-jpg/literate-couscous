@@ -1,0 +1,84 @@
+name: Windows Server 2025 RDP via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-rdp:
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.92.3-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$installerPath`" /qn /norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "MSI exit code: $($p.ExitCode)" }
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $authKey = "${{ secrets.TAILSCALE_AUTHKEY }}"
+          if ([string]::IsNullOrWhiteSpace($authKey)) { throw "TAILSCALE_AUTHKEY is missing" }
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          Start-Service -Name Tailscale -ErrorAction SilentlyContinue
+          & $tsExe up --authkey=$authKey --hostname="gh-runner-$env:GITHUB_RUN_ID" --unattended
+
+          $tsIP = $null
+          for ($i = 0; $i -lt 24; $i++) {
+            $ipOut = & $tsExe ip -4 2>$null
+            if ($ipOut) {
+              $tsIP = ($ipOut | Select-Object -First 1).ToString().Trim()
+              if ($tsIP) { break }
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $tsIP) { throw "Tailscale IPv4 timeout" }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Enable Windows RDP and Create Temp User (123456)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $secExport = "$env:TEMP\secpol.cfg"
+          $secDb = "$env:TEMP\secedit.sdb"
+          secedit /export /cfg $secExport /areas SECURITYPOLICY | Out-Null
+          (Get-Content $secExport) `
+            -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' `
+            -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 4' |
+            Set-Content $secExport
+          secedit /configure /db $secDb /cfg $secExport /areas SECURITYPOLICY | Out-Null
+
+          $username = "rdpuser"
+          $passwordPlain = "123456"
+          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
+            net user $username $passwordPlain /add / expires:never | Out-Null
+          } else {
+            net user $username $passwordPlain | Out-Null
+          }
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+      - name: Output RDP Credentials and Hold Session
+        shell: pwsh
+        run: |
+          $ip = $env:TAILSCALE_IP
+          Write-Host "=== WINDOWS SERVER 2025 RDP ACCESS ==="
+          Write-Host "Host / IP : $ip"
+          Write-Host "Port      : 3389"
+          Write-Host "Username  : rdpuser"
+          Write-Host "Password  : 123456"
+          Write-Host "======================================"
+          Start-Sleep -Seconds 21600
